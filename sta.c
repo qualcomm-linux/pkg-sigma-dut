@@ -9,6 +9,7 @@
  */
 
 #include "sigma_dut.h"
+#include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -1521,7 +1522,7 @@ static void enable_sta_ipv6_configuration(struct sigma_dut *dut,
 					      const char *ifname,
 					      char *buf, size_t buf_size)
 {
-#if (defined(ANDROID) || (defined(__linux__) && !defined(LINUX_EMBEDDED)))
+#if defined(ANDROID) || defined(__linux__)
 	snprintf(buf, buf_size,
 		 "sysctl net.ipv6.conf.%s.disable_ipv6=1",
 		 ifname);
@@ -1538,7 +1539,9 @@ static void enable_sta_ipv6_configuration(struct sigma_dut *dut,
 		sigma_dut_print(dut, DUT_MSG_DEBUG,
 				"Failed to enable IPv6 address");
 	}
-#elif defined(LINUX_EMBEDDED)
+#endif /* ANDROID || __linux__ */
+#ifdef LINUX_EMBEDDED
+	/* Set accept_ra after the disable_ipv6 toggle above */
 	snprintf(buf, buf_size,
 		"echo 2 > /proc/sys/net/ipv6/conf/%s/accept_ra",
 		ifname);
@@ -1547,9 +1550,7 @@ static void enable_sta_ipv6_configuration(struct sigma_dut *dut,
 		sigma_dut_print(dut, DUT_MSG_DEBUG,
 				"Failed to set accept_ra for IPv6 address");
 	}
-#else
-	/* No configuration changes needed */
-#endif
+#endif /* LINUX_EMBEDDED */
 }
 
 
@@ -2118,7 +2119,7 @@ static int set_wpa_common(struct sigma_dut *dut, struct sigma_conn *conn,
 	char *pos;
 	int id, rem, ret;
 	int cipher_set = 0;
-	int owe, sae;
+	int owe, eppke, sae, eppke_sae_psk;
 	int suite_b = 0;
 
 	id = add_network_common(dut, conn, ifname, cmd);
@@ -2127,11 +2128,17 @@ static int set_wpa_common(struct sigma_dut *dut, struct sigma_conn *conn,
 
 	val = get_param(cmd, "Type");
 	owe = val && strcasecmp(val, "OWE") == 0;
-	sae = val && strcasecmp(val, "SAE") == 0;
+	eppke = val && strcasecmp(val, "EPPKE") == 0;
+	sae = val && (strcasecmp(val, "SAE") == 0 ||
+		      strcasecmp(val, "EPPKE-SAE") == 0);
+	eppke_sae_psk = val && (strcasecmp(val, "EPPKE-SAE") == 0 ||
+				strcasecmp(val, "EPPKE-PSK-SAE") == 0);
 
 	val = get_param(cmd, "keyMgmtType");
 	if (!val && owe)
 		val = "OWE";
+	else if (!val && eppke)
+		val = "EPPKE";
 	if (val == NULL) {
 		/* keyMgmtType is being replaced with AKMSuiteType, so ignore
 		 * this missing parameter and assume proto=WPA2. */
@@ -2155,7 +2162,8 @@ static int set_wpa_common(struct sigma_dut *dut, struct sigma_conn *conn,
 		suite_b = 1;
 		if (set_network(ifname, id, "proto", "WPA2") < 0)
 			return -2;
-	} else if (strcasecmp(val, "OWE") == 0) {
+	} else if (strcasecmp(val, "OWE") == 0 ||
+		   strcasecmp(val, "EPPKE") == 0) {
 	} else if (strcasecmp(val, "WPA3") == 0) {
 		if (set_network(ifname, id, "proto", "RSN") < 0)
 			return -2;
@@ -2216,7 +2224,8 @@ static int set_wpa_common(struct sigma_dut *dut, struct sigma_conn *conn,
 				  "errorCode,Unrecognized PairwiseCipher value");
 			return 0;
 		}
-	} else if (dut->device_mode == MODE_11BE) {
+	} else if (dut->device_mode == MODE_11BE ||
+		   dut->device_mode == MODE_11BN) {
 		cipher_set = 1;
 		if (set_network(ifname, id, "pairwise", "GCMP-256") < 0)
 			return -2;
@@ -2262,13 +2271,14 @@ static int set_wpa_common(struct sigma_dut *dut, struct sigma_conn *conn,
 			return ERROR_SEND_STATUS;
 	}
 
-	if (!cipher_set && !owe) {
+	if (!cipher_set && !owe && !eppke) {
 		send_resp(dut, conn, SIGMA_ERROR,
 			  "errorCode,Missing encpType and PairwiseCipher");
 		return 0;
 	}
 
-	if (dut->device_mode == MODE_11BE &&
+	if ((dut->device_mode == MODE_11BE ||
+	     dut->device_mode == MODE_11BN) &&
 	    set_network(ifname, id, "beacon_prot", "1") < 0)
 		sigma_dut_print(dut, DUT_MSG_ERROR,
 				"Failed to enable beacon protection");
@@ -2297,7 +2307,8 @@ static int set_wpa_common(struct sigma_dut *dut, struct sigma_conn *conn,
 				  "errorCode,Unrecognized GroupCipher value");
 			return 0;
 		}
-	} else if (dut->device_mode == MODE_11BE || sae) {
+	} else if (dut->device_mode == MODE_11BE ||
+		   dut->device_mode == MODE_11BN || sae) {
 		if (set_network(ifname, id, "group", "GCMP-256 CCMP") < 0)
 			return -2;
 	} else if (dut->program == PROGRAM_WPA3) {
@@ -2361,8 +2372,9 @@ static int set_wpa_common(struct sigma_dut *dut, struct sigma_conn *conn,
 				  "errorCode,Failed to set GroupMgntCipher");
 			return 0;
 		}
-	} else if (sae && set_network(ifname, id, "group_mgmt",
-				      "BIP-GMAC-256 AES-128-CMAC") < 0) {
+	} else if ((sae || dut->device_mode == MODE_11BN) &&
+		   set_network(ifname, id, "group_mgmt",
+			       "BIP-GMAC-256 AES-128-CMAC") < 0) {
 		send_resp(dut, conn, SIGMA_ERROR,
 			  "errorCode,Failed to set GroupMgntCipher");
 		return 0;
@@ -2448,7 +2460,7 @@ static int set_wpa_common(struct sigma_dut *dut, struct sigma_conn *conn,
 			send_resp(dut, conn, SIGMA_INVALID, "errorCode,Unrecognized PMF value");
 			return 0;
 		}
-	} else if (owe || suite_b) {
+	} else if (owe || eppke || suite_b) {
 		dut->sta_pmf = STA_PMF_REQUIRED;
 		if (set_network(ifname, id, "ieee80211w", "2") < 0)
 			return -2;
@@ -2462,12 +2474,16 @@ static int set_wpa_common(struct sigma_dut *dut, struct sigma_conn *conn,
 		return ERROR_SEND_STATUS;
 
 	if (dut->ocvc && dut->device_mode != MODE_11BE &&
+	    dut->device_mode != MODE_11BN &&
 	    set_network(ifname, id, "ocv", "1") < 0)
 		return ERROR_SEND_STATUS;
 
 	val = get_param(cmd, "PMKSACachingPrivacy");
 	if (val && set_network(ifname, id, "pmksa_privacy",
 			       get_enable_disable(val) ? "1" : "0") < 0)
+		return ERROR_SEND_STATUS;
+	if (!val && dut->device_mode == MODE_11BN && eppke_sae_psk &&
+	    set_network(ifname, id, "pmksa_privacy", "1") < 0)
 		return ERROR_SEND_STATUS;
 
 	return id;
@@ -2712,9 +2728,26 @@ static enum sigma_cmd_result cmd_sta_set_psk(struct sigma_dut *dut,
 		} else if (!akm) {
 			const char *key_mgmt = "SAE";
 
-			if (dut->device_mode == MODE_11BE)
+			if (dut->device_mode == MODE_11BE ||
+			    dut->device_mode == MODE_11BN)
 				key_mgmt = "SAE-EXT-KEY SAE";
 			if (set_network(ifname, id, "key_mgmt", key_mgmt) < 0)
+				return -2;
+		}
+		if (wpa_command(ifname, "SET sae_groups ") != 0) {
+			sigma_dut_print(dut, DUT_MSG_ERROR,
+					"Failed to clear sae_groups to default");
+			return -2;
+		}
+		if (!pmf) {
+			dut->sta_pmf = STA_PMF_REQUIRED;
+			if (set_network(ifname, id, "ieee80211w", "2") < 0)
+				return -2;
+		}
+	} else if (type && strcasecmp(type, "EPPKE-SAE") == 0) {
+		if (!akm) {
+			if (set_network(ifname, id, "key_mgmt",
+					"EPPKE SAE-EXT-KEY SAE") < 0)
 				return -2;
 		}
 		if (wpa_command(ifname, "SET sae_groups ") != 0) {
@@ -2781,7 +2814,8 @@ static enum sigma_cmd_result cmd_sta_set_psk(struct sigma_dut *dut,
 	val = get_param(cmd, "passPhrase");
 	if (val == NULL)
 		return -1;
-	if (type && strcasecmp(type, "SAE") == 0) {
+	if (type && (strcasecmp(type, "SAE") == 0 ||
+		     strcasecmp(type, "EPPKE-SAE") == 0)) {
 		if (set_network_quoted(ifname, id, "sae_password", val) < 0)
 			return -2;
 	} else {
@@ -2807,6 +2841,24 @@ static enum sigma_cmd_result cmd_sta_set_psk(struct sigma_dut *dut,
 					"Failed to clear sae_groups");
 			return -2;
 		}
+	}
+
+	if ((type && (strcasecmp(type, "EPPKE-PSK-SAE") == 0 ||
+		      strcasecmp(type, "EPPKE-SAE") == 0)) ||
+	    (dut->akm_values & (1 << AKM_EPPKE))) {
+		if (val) {
+			snprintf(buf, sizeof(buf), "SET pasn_groups %s", val);
+			if (wpa_command(ifname, buf) != 0) {
+				sigma_dut_print(dut, DUT_MSG_ERROR,
+						"Failed to set pasn_groups");
+				return -2;
+			}
+		} else if (wpa_command(ifname, "SET pasn_groups ") != 0) {
+			sigma_dut_print(dut, DUT_MSG_ERROR,
+					"Failed to clear pasn_groups");
+			return -2;
+		}
+
 	}
 
 	val = get_param(cmd, "InvalidSAEElement");
@@ -3206,6 +3258,11 @@ static int set_eap_common(struct sigma_dut *dut, struct sigma_conn *conn,
 		erp = 1;
 	if (erp && set_network(ifname, id, "erp", "1") < 0)
 		return ERROR_SEND_STATUS;
+
+	val = get_param(cmd, "IEEE8021x_Auth");
+	if (val && set_network(ifname, id, "eap_over_auth_frame",
+			       get_enable_disable(val) ? "1" : "0") < 0)
+		return -2;
 
 	dut->sta_associate_wait_connect = 1;
 
@@ -3700,6 +3757,52 @@ static enum sigma_cmd_result sta_set_owe(struct sigma_dut *dut,
 }
 
 
+static enum sigma_cmd_result sta_set_eppke(struct sigma_dut *dut,
+					    struct sigma_conn *conn,
+					    struct sigma_cmd *cmd)
+{
+	const char *intf = get_param(cmd, "Interface");
+	const char *ifname, *val;
+	int id;
+
+	if (intf == NULL)
+		return INVALID_SEND_STATUS;
+
+	if (strcmp(intf, get_main_ifname(dut)) == 0)
+		ifname = get_station_ifname(dut);
+	else
+		ifname = intf;
+
+	id = set_wpa_common(dut, conn, ifname, cmd);
+	if (id < 0)
+		return id;
+
+	val = get_param(cmd, "AKMSuiteType");
+	if (!val && set_network(ifname, id, "key_mgmt", "EPPKE") < 0)
+		return ERROR_SEND_STATUS;
+
+	if (wpa_command(ifname, "SET pasn_groups ") != 0) {
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"Failed to clear pasn_groups");
+		return ERROR_SEND_STATUS;
+	}
+
+	val = get_param(cmd, "ECGroupID");
+	if (val) {
+		char buf[64];
+
+		snprintf(buf, sizeof(buf), "SET pasn_groups %s", val);
+		if (wpa_command(ifname, buf) != 0) {
+			sigma_dut_print(dut, DUT_MSG_ERROR,
+					"Failed to set pasn_groups");
+			return ERROR_SEND_STATUS;
+		}
+	}
+
+	return SUCCESS_SEND_STATUS;
+}
+
+
 static int get_key_mgmt_capa(struct sigma_dut *dut)
 {
 	char key_mgmt[500];
@@ -3913,7 +4016,8 @@ static enum sigma_cmd_result sta_set_wpa3_transition(struct sigma_dut *dut,
 		return ERROR_SEND_STATUS;
 	}
 
-	if (dut->device_mode == MODE_11BE &&
+	if ((dut->device_mode == MODE_11BE ||
+	     dut->device_mode == MODE_11BN) &&
 	    (!(dut->key_mgmt_capa & BIT(SIGMA_AKM_SAE_EXT_KEY)) ||
 	     !(dut->pairwise_ciphers_capa & BIT(SIGMA_CIPHER_GCMP_256)) ||
 	     !(dut->group_ciphers_capa & BIT(SIGMA_CIPHER_GCMP_256)) ||
@@ -4077,6 +4181,7 @@ static enum sigma_cmd_result sta_set_wpa3_transition(struct sigma_dut *dut,
 		return ERROR_SEND_STATUS;
 
 	if (dut->ocvc && dut->device_mode != MODE_11BE &&
+	    dut->device_mode != MODE_11BN &&
 	    set_network(ifname, id, "ocv", "1") < 0)
 		return ERROR_SEND_STATUS;
 
@@ -4105,10 +4210,13 @@ static enum sigma_cmd_result cmd_sta_set_security(struct sigma_dut *dut,
 		return sta_set_open(dut, conn, cmd);
 	if (strcasecmp(type, "OWE") == 0)
 		return sta_set_owe(dut, conn, cmd);
+	if (strcasecmp(type, "EPPKE") == 0)
+		return sta_set_eppke(dut, conn, cmd);
 	if (strcasecmp(type, "PSK") == 0 ||
 	    strcasecmp(type, "PSK-SAE") == 0 ||
 	    strcasecmp(type, "SAE") == 0 ||
-	    strcasecmp(type, "EPPKE-PSK-SAE") == 0)
+	    strcasecmp(type, "EPPKE-PSK-SAE") == 0 ||
+	    strcasecmp(type, "EPPKE-SAE") == 0)
 		return cmd_sta_set_psk(dut, conn, cmd);
 	if (strcasecmp(type, "EAPTLS") == 0 ||
 	    strcasecmp(type, "EAPTLS_1_3") == 0)
@@ -4190,6 +4298,57 @@ int ath6kl_client_uapsd(struct sigma_dut *dut, const char *intf, int uapsd)
 		fclose(f);
 	}
 #endif /* __linux__ */
+
+	return 0;
+}
+
+
+static int ath12k_get_debugfs_file(const char *intf, const char *entry,
+				   char *fname, size_t fname_len)
+{
+	char path[128], phy_link[128], *pos;
+	ssize_t res;
+
+	res = snprintf(phy_link, sizeof(phy_link), "/sys/class/net/%s/phy80211",
+		       intf);
+	if (res < 0 || (size_t) res >= sizeof(phy_link))
+		return -1;
+
+	res = readlink(phy_link, path, sizeof(path));
+	if (res < 0 || res >= (int) sizeof(path))
+		return -1;
+
+	path[res] = '\0';
+	pos = strrchr(path, '/');
+	pos = pos ? pos + 1 : path;
+
+	res = snprintf(fname, fname_len,
+		       "/sys/kernel/debug/ieee80211/%s/ath12k/%s", pos, entry);
+	if (res < 0 || res >= (int) fname_len)
+		return -1;
+
+	return 0;
+}
+
+
+static int ath12k_write_debugfs_u8(struct sigma_dut *dut, const char *intf,
+				   const char *entry, u8 value)
+{
+	char fname[128];
+	FILE *f;
+
+	if (ath12k_get_debugfs_file(intf, entry, fname, sizeof(fname)))
+		return -1;
+
+	f = fopen(fname, "w");
+	if (!f)
+		return -1;
+
+	fprintf(f, "%u\n", (unsigned int) value);
+	fclose(f);
+
+	sigma_dut_print(dut, DUT_MSG_DEBUG, "Set %s=%u via %s",
+			entry, (unsigned int) value, fname);
 
 	return 0;
 }
@@ -4794,6 +4953,12 @@ enum qca_sta_helper_config_params {
 	 * QCA_WLAN_VENDOR_ATTR_CONFIG_SETUP_LINK_RECONFIG_SUPPORT
 	 */
 	STA_SET_LINK_RECONFIG_SUPPORT,
+
+	/* For the attribute QCA_WLAN_VENDOR_ATTR_CONFIG_2X_LDPC_TX */
+	STA_SET_2X_LDPC_TX,
+
+	/* For the attribute QCA_WLAN_VENDOR_ATTR_CONFIG_2X_LDPC_RX */
+	STA_SET_2X_LDPC_RX,
 };
 
 
@@ -4801,9 +4966,9 @@ static int sta_config_params(struct sigma_dut *dut, const char *intf,
 			     enum qca_sta_helper_config_params config_cmd,
 			     int value)
 {
+	int ret = -1;
 #ifdef NL80211_SUPPORT
 	struct nl_msg *msg;
-	int ret;
 	struct nlattr *params;
 	int ifindex;
 
@@ -4949,26 +5114,65 @@ static int sta_config_params(struct sigma_dut *dut, const char *intf,
 			       value))
 			goto fail;
 		break;
+	case STA_SET_2X_LDPC_TX:
+		if (nla_put_u8(msg,
+			       QCA_WLAN_VENDOR_ATTR_CONFIG_2X_LDPC_TX,
+			       value))
+			goto fail;
+		break;
+	case STA_SET_2X_LDPC_RX:
+		if (nla_put_u8(msg,
+			       QCA_WLAN_VENDOR_ATTR_CONFIG_2X_LDPC_RX,
+			       value))
+			goto fail;
+		break;
 	}
 	nla_nest_end(msg, params);
 
 	ret = send_and_recv_msgs(dut, dut->nl_ctx, msg, NULL, NULL);
-	if (ret) {
-		sigma_dut_print(dut, DUT_MSG_ERROR,
-				"%s: err in send_and_recv_msgs, ret=%d",
-				__func__, ret);
-		return ret;
-	}
+	if (!ret)
+		return 0;
 
-	return 0;
+	sigma_dut_print(dut, DUT_MSG_ERROR,
+			"%s: err in send_and_recv_msgs, ret=%d",
+			__func__, ret);
+	goto nl_done;
 
 fail:
 	sigma_dut_print(dut, DUT_MSG_ERROR,
 			"%s: err in adding vendor_cmd and vendor_data",
 			__func__);
 	nlmsg_free(msg);
+nl_done:
 #endif /* NL80211_SUPPORT */
-	return -1;
+
+	if (get_driver_type(dut) == DRIVER_MAC80211) {
+		const char *entry = NULL;
+		u8 debugfs_val = 0;
+
+		switch (config_cmd) {
+		case STA_SET_EHT_MLO_MAX_SIMULTANEOUS_LINKS:
+			entry = "mlo_max_simultaneous_links";
+			debugfs_val = (u8) value;
+			break;
+		case STA_SET_EHT_EML_CAPABILITY:
+			entry = "eml_capa_present";
+			debugfs_val = !!value;
+			break;
+		case STA_SET_T2LM_NEG_SUPPORT:
+			entry = "ttlm_neg_support";
+			debugfs_val = (u8) value;
+			break;
+		default:
+			break;
+		}
+
+		if (entry)
+			ret = ath12k_write_debugfs_u8(dut, intf, entry,
+						      debugfs_val);
+	}
+
+	return ret;
 }
 
 
@@ -5919,7 +6123,8 @@ static enum sigma_cmd_result cmd_sta_associate(struct sigma_dut *dut,
 
 	dut->server_cert_tod = 0;
 
-	if ((dut->program == PROGRAM_EHT || dut->device_mode == MODE_11BE) &&
+	if ((dut->program == PROGRAM_EHT || dut->program == PROGRAM_UHR ||
+	     dut->device_mode == MODE_11BE || dut->device_mode == MODE_11BN) &&
 	    get_driver_type(dut) == DRIVER_WCN) {
 		if (multi_link) {
 			sigma_dut_print(dut, DUT_MSG_DEBUG,
@@ -5938,6 +6143,30 @@ static enum sigma_cmd_result cmd_sta_associate(struct sigma_dut *dut,
 			sta_config_params(dut, intf,
 					  STA_SET_EHT_MLO_MAX_NUM_LINKS, 1);
 		}
+	}
+
+	if ((dut->program == PROGRAM_EHT || dut->device_mode == MODE_11BE) &&
+	    get_driver_type(dut) == DRIVER_MAC80211) {
+		/* Use wpa_supplicant control interface for mac80211 drivers. */
+		if (multi_link) {
+			sigma_dut_print(dut, DUT_MSG_DEBUG,
+					"multi link %s", multi_link);
+			if (strcasecmp(multi_link, "Enable") == 0)
+				strlcpy(buf, "SET mld_force_single_link 0",
+					sizeof(buf));
+			else
+				strlcpy(buf, "SET mld_force_single_link 1",
+					sizeof(buf));
+		} else {
+			sigma_dut_print(dut, DUT_MSG_DEBUG,
+					"multi link config is not present");
+			strlcpy(buf, "SET mld_force_single_link 1",
+				sizeof(buf));
+		}
+
+		if (wpa_command(ifname, buf) < 0)
+			sigma_dut_print(dut, DUT_MSG_INFO,
+					"Failed to set mld_force_single_link");
 	}
 
 	if (dut->rsne_override) {
@@ -6216,7 +6445,9 @@ static enum sigma_cmd_result cmd_sta_associate(struct sigma_dut *dut,
 				}
 			}
 			if (((dut->program == PROGRAM_EHT ||
-			      dut->device_mode == MODE_11BE) &&
+			      dut->program == PROGRAM_UHR ||
+			      dut->device_mode == MODE_11BE ||
+			      dut->device_mode == MODE_11BN) &&
 			     get_driver_type(dut) == DRIVER_WCN) &&
 			    (!multi_link ||
 			     strcasecmp(multi_link, "Disable") == 0))
@@ -6982,6 +7213,28 @@ static void wcn_sta_set_ldpc(struct sigma_dut *dut, const char *intf, int ldpc)
 }
 
 
+static void wcn_sta_set_2x_ldpc_tx(struct sigma_dut *dut, const char *intf,
+				   int enable)
+{
+#ifdef NL80211_SUPPORT
+	if (sta_config_params(dut, intf, STA_SET_2X_LDPC_TX, enable) != 0)
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"set 2x_ldpc_tx nl cmd failed");
+#endif /* NL80211_SUPPORT */
+}
+
+
+static void wcn_sta_set_2x_ldpc_rx(struct sigma_dut *dut, const char *intf,
+				   int enable)
+{
+#ifdef NL80211_SUPPORT
+	if (sta_config_params(dut, intf, STA_SET_2X_LDPC_RX, enable) != 0)
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"set 2x_ldpc_rx nl cmd failed");
+#endif /* NL80211_SUPPORT */
+}
+
+
 static int mbo_set_cellular_data_capa(struct sigma_dut *dut,
 				      struct sigma_conn *conn,
 				      const char *intf, int capa)
@@ -7570,8 +7823,9 @@ cmd_sta_preset_testparameters(struct sigma_dut *dut, struct sigma_conn *conn,
 
 	if (val &&
 	    (strcasecmp(val, "MBO") == 0 || strcasecmp(val, "HE") == 0 ||
-	     strcasecmp(val, "EHT") == 0)) {
-		bool eht = strcasecmp(val, "EHT") == 0;
+	     strcasecmp(val, "EHT") == 0 || strcasecmp(val, "UHR") == 0)) {
+		bool eht = strcasecmp(val, "EHT") == 0 ||
+			strcasecmp(val, "UHR") == 0;
 
 		val = get_param(cmd, "Cellular_Data_Cap");
 		if (val &&
@@ -7666,7 +7920,8 @@ cmd_sta_preset_testparameters(struct sigma_dut *dut, struct sigma_conn *conn,
 		    strcmp(val, "11na") == 0 ||
 		    strcmp(val, "11an") == 0 ||
 		    strcmp(val, "11ax") == 0 ||
-		    strcmp(val, "11be") == 0) {
+		    strcmp(val, "11be") == 0 ||
+		    strcmp(val, "11bn") == 0) {
 			/* STA supports all modes by default */
 			dut->device_mode = dev_mode_to_enum(val);
 		} else {
@@ -8186,6 +8441,23 @@ cmd_sta_preset_testparameters(struct sigma_dut *dut, struct sigma_conn *conn,
 		if (wpa_command(intf, buf) != 0) {
 			send_resp(dut, conn, SIGMA_ERROR,
 				"ErrorCode,Failed to set random RSNXE data");
+			return STATUS_SENT_ERROR;
+		}
+	}
+
+	val = get_param(cmd, "PMKID_Initial");
+	if (val) {
+		int pmkid_cnt = atoi(val);
+		char buf[30];
+		int len;
+
+		len = snprintf(buf, sizeof(buf), "TEST_RANDOM_PMKID_COUNT %d",
+			       pmkid_cnt);
+
+		if (len < 0 || len >= sizeof(buf) ||
+		    wpa_command(intf, buf) != 0) {
+			send_resp(dut, conn, SIGMA_ERROR,
+				  "ErrorCode,Failed to update PMKID_Initial");
 			return STATUS_SENT_ERROR;
 		}
 	}
@@ -9386,6 +9658,7 @@ static enum sigma_cmd_result cmd_sta_disconnect(struct sigma_dut *dut,
 	if (dut->program == PROGRAM_OCE ||
 	    dut->program == PROGRAM_HE ||
 	    dut->program == PROGRAM_EHT ||
+	    dut->program == PROGRAM_UHR ||
 	    dut->program == PROGRAM_LOCR2 ||
 	    dut->program == PROGRAM_PR ||
 	    (val && atoi(val) == 1)) {
@@ -9453,7 +9726,8 @@ static enum sigma_cmd_result cmd_sta_reassoc(struct sigma_dut *dut,
 
 	/* The current network may be from sta_associate or sta_hs2_associate */
 	if ((wifi_chip_type != DRIVER_WCN ||
-	     (dut->device_mode == MODE_11BE && !fastreassoc)) &&
+	     ((dut->device_mode == MODE_11BE ||
+	       dut->device_mode == MODE_11BN) && !fastreassoc)) &&
 	    wifi_chip_type != DRIVER_AR6003 &&
 	    (set_network(intf, dut->infra_network_id, "bssid", bssid) < 0 ||
 	     set_network(intf, 0, "bssid", bssid) < 0)) {
@@ -9834,6 +10108,8 @@ static int qca_nl80211_get_sta_info(struct sigma_dut *dut, const char *intf,
 	struct nl_msg *msg;
 	int ifindex, ret;
 
+	memset(sta_data, 0, sizeof(*sta_data));
+
 	ifindex = if_nametoindex(intf);
 	if (ifindex == 0) {
 		sigma_dut_print(dut, DUT_MSG_ERROR,
@@ -10131,7 +10407,8 @@ static enum sigma_cmd_result cmd_sta_get_parameter(struct sigma_dut *dut,
 		return sta_get_parameter_60g(dut, conn, cmd);
 
 	if (strcasecmp(program, "he") == 0 ||
-	    strcasecmp(program, "eht") == 0)
+	    strcasecmp(program, "eht") == 0 ||
+	    strcasecmp(program, "uhr") == 0)
 		return sta_get_parameter_he(dut, conn, cmd);
 
 #ifdef ANDROID_NAN
@@ -10233,6 +10510,14 @@ static int sta_set_eht_mcs(struct sigma_dut *dut, const char *intf, uint8_t mcs)
 {
 	return wcn_wifi_test_config_set_u8(
 		dut, intf, QCA_WLAN_VENDOR_ATTR_WIFI_TEST_CONFIG_EHT_MCS, mcs);
+}
+
+
+static int sta_set_uhr_mcs(struct sigma_dut *dut, const char *intf,
+			   enum eht_mcs_config mcs)
+{
+	return wcn_wifi_test_config_set_u8(
+		dut, intf, QCA_WLAN_VENDOR_ATTR_WIFI_TEST_CONFIG_UHR_MCS, mcs);
 }
 
 #endif /* NL80211_SUPPORT */
@@ -10635,6 +10920,21 @@ static int sta_set_tx_su_ppdu_cfg(struct sigma_dut *dut, const char *intf,
 #else /* NL80211_SUPPORT */
 	sigma_dut_print(dut, DUT_MSG_ERROR,
 			"Tx SU PPDU cannot be set without NL80211_SUPPORT defined");
+	return -1;
+#endif /* NL80211_SUPPORT */
+}
+
+
+static int sta_set_uhr_testbed_def(struct sigma_dut *dut, const char *intf,
+				   int cfg)
+{
+#ifdef NL80211_SUPPORT
+	return wcn_wifi_test_config_set_u8(
+		dut, intf,
+		QCA_WLAN_VENDOR_ATTR_WIFI_TEST_CONFIG_SET_UHR_TESTBED_DEFAULTS,
+		cfg);
+#else /* NL80211_SUPPORT */
+	sigma_dut_print(dut, DUT_MSG_ERROR, "NL80211_SUPPORT is not defined");
 	return -1;
 #endif /* NL80211_SUPPORT */
 }
@@ -11241,11 +11541,13 @@ static void sta_reset_default_wcn(struct sigma_dut *dut, const char *intf,
 	/* reset phymode to auto */
 	if (dut->program == PROGRAM_HE || dut->program == PROGRAM_EHT ||
 	    dut->device_mode == MODE_11BE || dut->program == PROGRAM_QM ||
-	    dut->program == PROGRAM_WPA3)
+	    dut->program == PROGRAM_WPA3 || dut->program == PROGRAM_UHR ||
+	    dut->device_mode == MODE_11BN)
 		sta_set_phymode(dut, intf, "auto");
 
 	if (dut->program == PROGRAM_HE || dut->program == PROGRAM_EHT ||
-	    dut->device_mode == MODE_11BE || dut->program == PROGRAM_QM) {
+	    dut->device_mode == MODE_11BE || dut->program == PROGRAM_QM ||
+	    dut->program == PROGRAM_UHR || dut->device_mode == MODE_11BN) {
 		/* reset the rate to Auto rate */
 		if (wcn_set_he_tx_rate(dut, intf, 0x0FFF, 2)) {
 			/* 0xFFF value for setting MCS 0-12 */
@@ -11497,7 +11799,8 @@ static void sta_reset_default_wcn(struct sigma_dut *dut, const char *intf,
 	}
 
 	if (dut->program == PROGRAM_EHT || dut->device_mode == MODE_11BE ||
-	    dut->program == PROGRAM_QM) {
+	    dut->program == PROGRAM_QM || dut->program == PROGRAM_UHR ||
+	    dut->device_mode == MODE_11BN) {
 		/* Reset the device EHT capabilities to its default supported
 		 * configuration. */
 		sta_set_eht_testbed_def(dut, intf, 0);
@@ -11529,6 +11832,33 @@ static void sta_reset_default_wcn(struct sigma_dut *dut, const char *intf,
 #endif /* NL80211_SUPPORT */
 		}
 	}
+
+	if (dut->program == PROGRAM_UHR || dut->device_mode == MODE_11BN) {
+		sta_set_uhr_testbed_def(dut, intf, 0);
+
+		if (type && strcasecmp(type, "Testbed") == 0)
+			sta_set_uhr_testbed_def(dut, intf, 1);
+
+#ifdef NL80211_SUPPORT
+		if (type && strcasecmp(type, "Testbed") == 0) {
+			dut->sta_uhr_mcs = 9;
+			ret = sta_set_uhr_mcs(dut, intf, EHT_MCS0_9);
+			if (ret) {
+				sigma_dut_print(dut, DUT_MSG_ERROR,
+						"UHR MCS reset to MCS0_9 failed, ret:%d",
+						ret);
+			}
+		} else {
+			dut->sta_uhr_mcs = 13;
+			ret = sta_set_uhr_mcs(dut, intf, EHT_MCS0_13);
+			if (ret) {
+				sigma_dut_print(dut, DUT_MSG_ERROR,
+						"UHR MCS reset to MCS0_13 failed, ret:%d",
+						ret);
+			}
+		}
+#endif /* NL80211_SUPPORT */
+	}
 }
 
 
@@ -11538,12 +11868,17 @@ static void sta_reset_default_mac80211(struct sigma_dut *dut, const char *intf)
 
 	if ((dut->program == PROGRAM_HE || dut->program == PROGRAM_EHT ||
 	    dut->device_mode == MODE_11BE || dut->program == PROGRAM_QM) &&
-	    strncmp(dut->device_driver, "ath12k", 6) == 0) {
+	    (strncmp(dut->device_driver, "ath12k", 6) == 0 ||
+	     strncmp(dut->device_driver, "ath11k", 6) == 0)) {
 		ret = mac80211_sta_set_addba_buf_size(dut, intf, 64);
 		if (ret)
 			sigma_dut_print(dut, DUT_MSG_ERROR,
 					"addba buf size set err %d", ret);
 	}
+
+	/* Clear the wpa_supplicant single-link override. */
+	wpa_command(intf, "SET mld_force_single_link 0");
+
 }
 
 
@@ -11830,6 +12165,7 @@ static enum sigma_cmd_result cmd_sta_reset_default(struct sigma_dut *dut,
 
 	wpa_command(intf, "WPS_ER_STOP");
 	wpa_command(intf, "FLUSH");
+	wpa_command(intf, "SET sae_groups ");
 	wpa_command(intf, "ERP_FLUSH");
 	wpa_command(intf, "SET radio_disabled 0");
 
@@ -11888,7 +12224,7 @@ static enum sigma_cmd_result cmd_sta_reset_default(struct sigma_dut *dut,
 
 	dut->sta_roaming_disabled = 0;
 	if (dut->program == PROGRAM_MBO || dut->program == PROGRAM_HE ||
-	    dut->program == PROGRAM_EHT) {
+	    dut->program == PROGRAM_EHT || dut->program == PROGRAM_UHR) {
 		free(dut->non_pref_ch_list);
 		dut->non_pref_ch_list = NULL;
 		free(dut->btm_query_cand_list);
@@ -13245,6 +13581,14 @@ cmd_sta_set_wireless_vht(struct sigma_dut *dut, struct sigma_conn *conn,
 		wcn_sta_set_ldpc(dut, intf, ldpc);
 	}
 
+	val = get_param(cmd, "2xLDPC_Tx");
+	if (val)
+		wcn_sta_set_2x_ldpc_tx(dut, intf, get_enable_disable(val));
+
+	val = get_param(cmd, "2xLDPC_Rx");
+	if (val)
+		wcn_sta_set_2x_ldpc_rx(dut, intf, get_enable_disable(val));
+
 	val = get_param(cmd, "BCC");
 	if (val) {
 		int bcc;
@@ -13437,7 +13781,47 @@ cmd_sta_set_wireless_vht(struct sigma_dut *dut, struct sigma_conn *conn,
 		}
 		mcs = atoi(result);
 
-		if (program && strcasecmp(program, "EHT") == 0) {
+		if (program && strcasecmp(program, "UHR") == 0) {
+#ifdef NL80211_SUPPORT
+			enum eht_mcs_config mcs_config;
+			int ret;
+
+			sigma_dut_print(dut, DUT_MSG_DEBUG,
+					"nss_mcs_cap: UHR: mcs: %d, nss %d",
+					mcs, nss);
+
+			if (mcs >= 0 && mcs <= 7) {
+				mcs_config = EHT_MCS0_7;
+			} else if (mcs > 7 && mcs <= 9) {
+				mcs_config = EHT_MCS0_9;
+			} else if (mcs > 9 && mcs <= 11) {
+				mcs_config = EHT_MCS0_11;
+			} else if (mcs > 11 && mcs <= 13) {
+				mcs_config = EHT_MCS0_13;
+			} else {
+				send_resp(dut, conn, SIGMA_ERROR,
+					  "errorCode,Invalid MCS");
+				return STATUS_SENT_ERROR;
+			}
+
+			ret = sta_set_uhr_mcs(dut, intf, mcs_config);
+			if (ret) {
+				sigma_dut_print(dut, DUT_MSG_ERROR,
+						"nss_mcs_cap: UHR: Setting of MCS failed, mcs_config: %d, ret: %d",
+						mcs_config, ret);
+				send_resp(dut, conn, SIGMA_ERROR,
+					  "errorCode,Failed to set MCS");
+				return STATUS_SENT_ERROR;
+			}
+			dut->sta_uhr_mcs = mcs;
+#else /* NL80211_SUPPORT */
+			sigma_dut_print(dut, DUT_MSG_ERROR,
+					"nss_mcs_cap: UHR: MCS cannot be changed without NL80211_SUPPORT defined");
+#endif /* NL80211_SUPPORT */
+		}
+
+		if (program && (strcasecmp(program, "EHT") == 0 ||
+				strcasecmp(program, "UHR") == 0)) {
 #ifdef NL80211_SUPPORT
 			uint8_t mcs_config;
 			int ret;
@@ -13474,7 +13858,8 @@ cmd_sta_set_wireless_vht(struct sigma_dut *dut, struct sigma_conn *conn,
 		}
 
 		if (program && (strcasecmp(program, "HE") == 0 ||
-				strcasecmp(program, "EHT") == 0)) {
+				strcasecmp(program, "EHT") == 0 ||
+				strcasecmp(program, "UHR") == 0)) {
 #ifdef NL80211_SUPPORT
 			enum he_mcs_config mcs_config;
 			int ret;
@@ -13485,7 +13870,8 @@ cmd_sta_set_wireless_vht(struct sigma_dut *dut, struct sigma_conn *conn,
 				mcs_config = HE_80_MCS0_9;
 			} else if (mcs > 9 && mcs <= 11) {
 				mcs_config = HE_80_MCS0_11;
-			} else if (strcasecmp(program, "EHT") == 0 &&
+			} else if ((strcasecmp(program, "EHT") == 0 ||
+				    strcasecmp(program, "UHR") == 0) &&
 				   mcs == 13) {
 				mcs_config = HE_80_MCS0_11;
 			} else {
@@ -14222,7 +14608,7 @@ sta_set_wireless_wpa3(struct sigma_dut *dut, struct sigma_conn *conn,
 		return STATUS_SENT_ERROR;
 	}
 
-	if (dut->device_mode == MODE_11BE)
+	if (dut->device_mode == MODE_11BE || dut->device_mode == MODE_11BN)
 		return cmd_sta_set_wireless_eht(dut, conn, cmd);
 
 	return cmd_sta_set_wireless_common(intf, dut, conn, cmd);
@@ -14272,11 +14658,11 @@ sta_set_wireless_loc_r2(struct sigma_dut *dut, struct sigma_conn *conn,
 
 
 static int sta_set_wireless_qm(struct sigma_dut *dut, struct sigma_conn *conn,
-				struct sigma_cmd *cmd)
+			       struct sigma_cmd *cmd)
 {
 	const char *intf = get_param(cmd, "Interface");
 
-	if (dut->device_mode == MODE_11BE)
+	if (dut->device_mode == MODE_11BE || dut->device_mode == MODE_11BN)
 		return cmd_sta_set_wireless_eht(dut, conn, cmd);
 
 	return cmd_sta_set_wireless_common(intf, dut, conn, cmd);
@@ -14308,7 +14694,7 @@ static enum sigma_cmd_result cmd_sta_set_wireless(struct sigma_dut *dut,
 			return sta_set_wireless_wpa3(dut, conn, cmd);
 		if (strcasecmp(val, "LOCR2") == 0 || strcasecmp(val, "PR") == 0)
 			return sta_set_wireless_loc_r2(dut, conn, cmd);
-		if (strcasecmp(val, "EHT") == 0)
+		if (strcasecmp(val, "EHT") == 0 || strcasecmp(val, "UHR") == 0)
 			return cmd_sta_set_wireless_eht(dut, conn, cmd);
 		if (strcasecmp(val, "QM") == 0)
 			return sta_set_wireless_qm(dut, conn, cmd);
@@ -18203,6 +18589,147 @@ cmd_sta_send_frame_reconf(struct sigma_dut *dut, struct sigma_conn *conn,
 }
 
 
+struct sta_uhr_omp_request_params {
+	bool link_id_present;
+	u8 link_id;
+	bool emlsr_mode_present;
+	u8 emlsr_mode;
+	bool padding_delay_present;
+	u8 padding_delay;
+};
+
+
+static int sta_send_uhr_omp_request(struct sigma_dut *dut, const char *intf,
+				    const struct sta_uhr_omp_request_params
+				    *params)
+{
+#ifdef NL80211_SUPPORT
+	struct nl_msg *msg;
+	struct nlattr *attr;
+	int ret;
+	int ifindex;
+
+	ifindex = if_nametoindex(intf);
+	if (ifindex == 0) {
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"%s: Index for interface %s failed",
+				__func__, intf);
+		return -1;
+	}
+
+	if (!(msg = nl80211_drv_msg(dut, dut->nl_ctx, ifindex, 0,
+				    NL80211_CMD_VENDOR)) ||
+	    nla_put_u32(msg, NL80211_ATTR_IFINDEX, ifindex) ||
+	    nla_put_u32(msg, NL80211_ATTR_VENDOR_ID, OUI_QCA) ||
+	    nla_put_u32(msg, NL80211_ATTR_VENDOR_SUBCMD,
+			QCA_NL80211_VENDOR_SUBCMD_UHR_OMP_REQUEST))
+		goto fail;
+
+	if (!(attr = nla_nest_start(msg, NL80211_ATTR_VENDOR_DATA)))
+		goto fail;
+
+	if (params->link_id_present &&
+	    nla_put_u8(msg, QCA_WLAN_VENDOR_ATTR_UHR_OMP_REQUEST_LINK_ID,
+		       params->link_id))
+		goto fail;
+
+	if (params->emlsr_mode_present &&
+	    nla_put_u8(msg, QCA_WLAN_VENDOR_ATTR_UHR_OMP_REQUEST_EMLSR_MODE,
+		       params->emlsr_mode))
+		goto fail;
+
+	if (params->padding_delay_present &&
+	    nla_put_u8(msg,
+		       QCA_WLAN_VENDOR_ATTR_UHR_OMP_REQUEST_EMLSR_PADDING_DELAY,
+		       params->padding_delay))
+		goto fail;
+
+	nla_nest_end(msg, attr);
+
+	ret = send_and_recv_msgs(dut, dut->nl_ctx, msg, NULL, NULL);
+	if (ret) {
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"%s: err in send_and_recv_msgs, ret=%d",
+				__func__, ret);
+	}
+
+	return ret;
+fail:
+	nlmsg_free(msg);
+	return -1;
+#else /* NL80211_SUPPORT */
+	sigma_dut_print(dut, DUT_MSG_ERROR, "NL80211_SUPPORT is not defined");
+	return -1;
+#endif /* NL80211_SUPPORT */
+}
+
+
+static enum sigma_cmd_result
+cmd_sta_send_frame_omp_req(struct sigma_dut *dut, struct sigma_conn *conn,
+			   const char *intf, struct sigma_cmd *cmd)
+{
+	const char *val;
+	struct sta_uhr_omp_request_params params;
+
+	memset(&params, 0, sizeof(params));
+
+	/* Dest_MAC is optional for the UHR OMP request and carries the AP
+	 * link MAC address. If it is not specified, the UHR OMP request
+	 * can be sent on any active link.
+	 */
+	val = get_param(cmd, "Dest_MAC");
+	if (val) {
+		char link[3];
+
+		if (get_mlo_link_id_ap_link_mac(dut, intf, val, link,
+						sizeof(link)) < 0) {
+			send_resp(dut, conn, SIGMA_ERROR,
+				  "ErrorCode,Failed to get MLO link ID for Dest_MAC");
+			return STATUS_SENT_ERROR;
+		}
+		params.link_id = (u8) atoi(link);
+		params.link_id_present = true;
+	}
+
+	val = get_param(cmd, "OMP_EMLSR_Mode");
+	if (val) {
+		if (strcasecmp(val, "Enable") == 0) {
+			params.emlsr_mode = 1;
+		} else if (strcasecmp(val, "Disable") == 0) {
+			params.emlsr_mode = 0;
+		} else {
+			send_resp(dut, conn, SIGMA_ERROR,
+				  "ErrorCode,Invalid OMP_EMLSR_Mode value");
+			return STATUS_SENT_ERROR;
+		}
+		params.emlsr_mode_present = true;
+	}
+
+	val = get_param(cmd, "OMP_EMLSR_PaddingDelay");
+	if (val) {
+		params.padding_delay = (u8) atoi(val);
+		params.padding_delay_present = true;
+	}
+
+	if (!params.emlsr_mode_present) {
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"%s: No UHR OMP request parameters specified",
+				__func__);
+		return INVALID_SEND_STATUS;
+	}
+
+	if (sta_send_uhr_omp_request(dut, intf, &params)) {
+		send_resp(dut, conn, SIGMA_ERROR,
+			  "ErrorCode,Failed to send UHR OMP request");
+		return STATUS_SENT_ERROR;
+	}
+
+	sigma_dut_print(dut, DUT_MSG_DEBUG, "UHR OMP request sent");
+
+	return SUCCESS_SEND_STATUS;
+}
+
+
 static enum sigma_cmd_result
 cmd_sta_send_frame_eht(struct sigma_dut *dut, struct sigma_conn *conn,
 		       const char *intf, struct sigma_cmd *cmd)
@@ -18213,6 +18740,9 @@ cmd_sta_send_frame_eht(struct sigma_dut *dut, struct sigma_conn *conn,
 	if (val) {
 		if (strcasecmp(val, "LinkReconfigReq") == 0)
 			return cmd_sta_send_frame_reconf(dut, conn, intf, cmd);
+
+		if (strcasecmp(val, "OMPReq") == 0)
+			return cmd_sta_send_frame_omp_req(dut, conn, intf, cmd);
 
 		if (strcasecmp(val, "ARPProbe") == 0)
 			return cmd_sta_send_frame_arpprobe(dut, conn, cmd,
@@ -18263,7 +18793,8 @@ enum sigma_cmd_result cmd_sta_send_frame(struct sigma_dut *dut,
 	val = get_param(cmd, "program");
 	if (val == NULL)
 		val = get_param(cmd, "frame");
-	if (val && strcasecmp(val, "EHT") == 0)
+	if (val && (strcasecmp(val, "EHT") == 0 ||
+		    strcasecmp(val, "UHR") == 0))
 		return cmd_sta_send_frame_eht(dut, conn, intf, cmd);
 	if (val && strcasecmp(val, "TDLS") == 0)
 		return cmd_sta_send_frame_tdls(dut, conn, cmd);
@@ -19025,6 +19556,234 @@ static int cmd_sta_set_rfeature_vht(const char *intf, struct sigma_dut *dut,
 }
 
 
+#ifdef NL80211_SUPPORT
+
+/*
+ * The UHR ratemask bitmap uses 20 bits per NSS to encode 24 MCS values
+ * (MCS 0-15, 17, 19, 20, 23). The bit layout within each 20-bit NSS group is:
+ *   b0-1   => MCS 14-15
+ *   b2-3   => MCS 0-1
+ *   b4     => MCS 17
+ *   b5-6   => MCS 2-3
+ *   b7     => MCS 19
+ *   b8     => MCS 4
+ *   b9     => MCS 20
+ *   b10-12 => MCS 5-7
+ *   b13    => MCS 23
+ *   b14-19 => MCS 8-13
+ * NSS1 occupies bits b0-19, NSS2 b20-39, NSS3 b40-59, NSS4 b60-79.
+ * Total bitmap size: 80 bits (10 bytes) for up to 4 NSS.
+ * Map MCS value to its bit offset within a 20-bit NSS group.
+ * Index is MCS value; value is bit offset (-1 = unsupported MCS).
+ */
+static const int uhr_mcs_to_bit[24] = {
+	2,  /* MCS 0  -> b2  */
+	3,  /* MCS 1  -> b3  */
+	5,  /* MCS 2  -> b5  */
+	6,  /* MCS 3  -> b6  */
+	8,  /* MCS 4  -> b8  */
+	10, /* MCS 5  -> b10 */
+	11, /* MCS 6  -> b11 */
+	12, /* MCS 7  -> b12 */
+	14, /* MCS 8  -> b14 */
+	15, /* MCS 9  -> b15 */
+	16, /* MCS 10 -> b16 */
+	17, /* MCS 11 -> b17 */
+	18, /* MCS 12 -> b18 */
+	19, /* MCS 13 -> b19 */
+	0,  /* MCS 14 -> b0  */
+	1,  /* MCS 15 -> b1  */
+	-1, /* MCS 16 -> not supported */
+	4,  /* MCS 17 -> b4  */
+	-1, /* MCS 18 -> not supported */
+	7,  /* MCS 19 -> b7  */
+	9,  /* MCS 20 -> b9  */
+	-1, /* MCS 21 -> not supported */
+	-1, /* MCS 22 -> not supported */
+	13, /* MCS 23 -> b13 */
+};
+
+/*
+ * wcn_send_uhr_ratemask_bitmap - Send an already-built 80-bit UHR rate mask
+ * bitmap via QCA_NL80211_VENDOR_SUBCMD_RATEMASK_CONFIG.
+ */
+static int wcn_send_uhr_ratemask_bitmap(struct sigma_dut *dut, const char *intf,
+					const uint8_t *bitmap,
+					size_t bitmap_len,
+					int link_id)
+{
+	struct nl_msg *msg;
+	struct nlattr *vendor_data, *list, *entry;
+	int ifindex, ret;
+
+	ifindex = if_nametoindex(intf);
+	if (ifindex == 0) {
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"%s: unknown interface %s", __func__, intf);
+		return -1;
+	}
+
+	if (!(msg = nl80211_drv_msg(dut, dut->nl_ctx, ifindex, 0,
+				    NL80211_CMD_VENDOR)) ||
+	    nla_put_u32(msg, NL80211_ATTR_IFINDEX, ifindex) ||
+	    nla_put_u32(msg, NL80211_ATTR_VENDOR_ID, OUI_QCA) ||
+	    nla_put_u32(msg, NL80211_ATTR_VENDOR_SUBCMD,
+			QCA_NL80211_VENDOR_SUBCMD_RATEMASK_CONFIG) ||
+	    !(vendor_data = nla_nest_start(msg, NL80211_ATTR_VENDOR_DATA)) ||
+	    !(list = nla_nest_start(msg,
+				    QCA_WLAN_VENDOR_ATTR_RATEMASK_PARAMS_LIST)))
+		goto fail;
+
+	if (!(entry = nla_nest_start(msg, 0)) ||
+	    nla_put_u8(msg, QCA_WLAN_VENDOR_ATTR_RATEMASK_PARAMS_TYPE,
+		       QCA_WLAN_RATEMASK_PARAMS_TYPE_UHR) ||
+	    nla_put(msg, QCA_WLAN_VENDOR_ATTR_RATEMASK_PARAMS_BITMAP,
+		    bitmap_len, bitmap) ||
+	    (link_id >= 0 &&
+	     nla_put_u8(msg, QCA_WLAN_VENDOR_ATTR_RATEMASK_PARAMS_LINK_ID,
+			link_id)))
+		goto fail;
+
+	nla_nest_end(msg, entry);
+	nla_nest_end(msg, list);
+	nla_nest_end(msg, vendor_data);
+
+	ret = send_and_recv_msgs(dut, dut->nl_ctx, msg, NULL, NULL);
+	if (ret) {
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"%s: send_and_recv_msgs failed, ret=%d (link_id=%d)",
+				__func__, ret, link_id);
+		return ret;
+	}
+
+	return 0;
+
+fail:
+	sigma_dut_print(dut, DUT_MSG_ERROR,
+			"%s: failed to build vendor msg (link_id=%d)",
+			__func__, link_id);
+	nlmsg_free(msg);
+	return -1;
+}
+
+
+/*
+ * wcn_build_uhr_ratemask_bitmap - Build an 80-bit UHR ratemask bitmap.
+ *
+ * @max_nss: when all_nss=1, highest NSS to enable (enables NSS 1..max_nss);
+ *           when all_nss=0, the single NSS to enable
+ * @max_mcs: when all_mcs=1, highest MCS to enable (enables MCS 0..max_mcs
+ *           plus inferior MCS: 14, 15, 17, 19, 20 when max_mcs >= 7 and
+ *           23 when max_mcs >= 9); when all_mcs=0, the single MCS to enable
+ * @all_nss: 0 = enable only max_nss; 1 = enable all NSS from 1 up to max_nss
+ * @all_mcs: 0 = enable only max_mcs; 1 = enable all MCS rates up to max_mcs
+ */
+static void wcn_build_uhr_ratemask_bitmap(uint8_t *bitmap, int max_nss,
+					  int max_mcs, int all_nss, int all_mcs)
+{
+	int n, n_start, m, bit_offset, abs_bit;
+
+	memset(bitmap, 0, 10);
+	n_start = all_nss ? 1 : max_nss;
+	for (n = n_start; n <= max_nss; n++) {
+		if (!all_mcs) {
+			bit_offset = uhr_mcs_to_bit[max_mcs];
+			abs_bit = (n - 1) * 20 + bit_offset;
+			bitmap[abs_bit / 8] |= (1 << (abs_bit % 8));
+			continue;
+		}
+		for (m = 0; m < (int) ARRAY_SIZE(uhr_mcs_to_bit); m++) {
+			if (uhr_mcs_to_bit[m] < 0)
+				continue;
+			/* Skip regular MCS above the configured max */
+			if (m <= 13 && m > max_mcs)
+				continue;
+			/* MCS 14, 15, 17, 19, 20: inferior to MCS 7 */
+			if ((m == 14 || m == 15 || m == 17 ||
+			     m == 19 || m == 20) && max_mcs < 7)
+				continue;
+			/* MCS 23: inferior to MCS 9 */
+			if (m == 23 && max_mcs < 9)
+				continue;
+			bit_offset = uhr_mcs_to_bit[m];
+			abs_bit = (n - 1) * 20 + bit_offset;
+			bitmap[abs_bit / 8] |= (1 << (abs_bit % 8));
+		}
+	}
+}
+
+#endif /* NL80211_SUPPORT */
+
+
+/*
+ * wcn_set_uhr_ratemask_all_links - Build and send a UHR ratemask for all
+ * connected MLO links (or the setup link when not in an MLO connection).
+ *
+ * @max_nss: when all_nss=0, the single NSS to enable; when all_nss=1, the
+ *           highest NSS to enable (NSS 1..max_nss)
+ * @max_mcs: when all_mcs=0, the single MCS to enable; when all_mcs=1, the
+ *           highest MCS to enable (MCS 0..max_mcs plus inferior MCS)
+ * @all_nss: 0 = enable only max_nss; 1 = enable all NSS from 1 up to max_nss
+ * @all_mcs: 0 = enable only max_mcs; 1 = enable all MCS rates up to max_mcs
+ */
+static int wcn_set_uhr_ratemask_all_links(struct sigma_dut *dut,
+					  const char *intf, int max_nss,
+					  int max_mcs, int all_nss, int all_mcs)
+{
+#ifdef NL80211_SUPPORT
+	uint8_t bitmap[10];
+	int links_bitmask, ret, i;
+
+	if (max_nss < 1 || max_nss > 4) {
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"%s: unsupported max_nss %d for UHR ratemask",
+				__func__, max_nss);
+		return -1;
+	}
+
+	if (max_mcs < 0 || max_mcs >= (int) ARRAY_SIZE(uhr_mcs_to_bit) ||
+	    (!all_mcs && uhr_mcs_to_bit[max_mcs] < 0)) {
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"%s: unsupported max_mcs %d for UHR ratemask",
+				__func__, max_mcs);
+		return -1;
+	}
+
+	wcn_build_uhr_ratemask_bitmap(bitmap, max_nss, max_mcs,
+				      all_nss, all_mcs);
+
+	sigma_dut_print(dut, DUT_MSG_DEBUG,
+			"%s: UHR ratemask (max_nss=%d max_mcs=%d all_nss=%d all_mcs=%d)",
+			__func__, max_nss, max_mcs, all_nss, all_mcs);
+
+	links_bitmask = get_connected_mlo_link_ids(dut, intf);
+	if (links_bitmask == 0)
+		return wcn_send_uhr_ratemask_bitmap(dut, intf, bitmap,
+						    sizeof(bitmap), -1);
+
+	for (i = 0; i < MAX_NUM_MLO_LINKS; i++) {
+		if (!(links_bitmask & BIT(i)))
+			continue;
+
+		ret = wcn_send_uhr_ratemask_bitmap(dut, intf, bitmap,
+						   sizeof(bitmap), i);
+		if (ret) {
+			sigma_dut_print(dut, DUT_MSG_ERROR,
+					"%s: failed for link ID %d",
+					__func__, i);
+			return ret;
+		}
+	}
+
+	return 0;
+#else /* NL80211_SUPPORT */
+	sigma_dut_print(dut, DUT_MSG_ERROR,
+			"nss_mcs_opt: UHR ratemask cannot be changed without NL80211_SUPPORT defined");
+	return -1;
+#endif /* NL80211_SUPPORT */
+}
+
+
 static enum sigma_cmd_result
 wcn_sta_set_rfeature_he(const char *intf, struct sigma_dut *dut,
 			struct sigma_conn *conn, struct sigma_cmd *cmd)
@@ -19038,7 +19797,9 @@ wcn_sta_set_rfeature_he(const char *intf, struct sigma_dut *dut,
 	if (val) {
 		/* String (nss_operating_mode; mcs_operating_mode) */
 		int nss, mcs, ratecode;
+		int nss_def = 0, mcs_def = 0;
 		char *saveptr;
+		const char *prog;
 
 		token = strdup(val);
 		if (!token)
@@ -19051,7 +19812,9 @@ wcn_sta_set_rfeature_he(const char *intf, struct sigma_dut *dut,
 			goto failed;
 		}
 		nss = 1;
-		if (strcasecmp(result, "def") != 0)
+		if (strcasecmp(result, "def") == 0)
+			nss_def = 1;
+		else
 			nss = atoi(result);
 
 		result = strtok_r(NULL, ";", &saveptr);
@@ -19061,8 +19824,36 @@ wcn_sta_set_rfeature_he(const char *intf, struct sigma_dut *dut,
 			goto failed;
 		}
 		mcs = 7;
-		if (strcasecmp(result, "def") != 0)
+		if (strcasecmp(result, "def") == 0)
+			mcs_def = 1;
+		else
 			mcs = atoi(result);
+
+		prog = get_param(cmd, "Prog");
+		if (!prog)
+			prog = get_param(cmd, "Program");
+		if ((prog && strcasecmp(prog, "UHR") == 0) ||
+		    dut->device_mode == MODE_11BN) {
+			int max_nss = nss_def ?
+				(dut->sta_nss > 0 ?
+				 dut->sta_nss : 1) : nss;
+			int max_mcs = mcs_def ?
+				(dut->sta_uhr_mcs > 0 ?
+				 dut->sta_uhr_mcs : 7) : mcs;
+
+			if (wcn_set_uhr_ratemask_all_links(dut, intf, max_nss,
+							   max_mcs, nss_def,
+							   mcs_def)) {
+				sigma_dut_print(dut, DUT_MSG_ERROR,
+						"nss_mcs_opt: UHR ratemask set failed (max_nss=%d max_mcs=%d all_nss=%d all_mcs=%d)",
+						max_nss, max_mcs, nss_def,
+						mcs_def);
+				goto failed;
+			}
+			free(token);
+			token = NULL;
+			goto nss_mcs_opt_done;
+		}
 
 		ratecode = 0x20; /* for nss:1 MCS 0 */
 		if (nss == 2) {
@@ -19134,6 +19925,7 @@ wcn_sta_set_rfeature_he(const char *intf, struct sigma_dut *dut,
 		}
 		free(token);
 	}
+nss_mcs_opt_done:
 
 	val = get_param(cmd, "ActiveTxMultiLinks");
 	if (val) {
@@ -19505,7 +20297,12 @@ wcn_sta_set_rfeature_he(const char *intf, struct sigma_dut *dut,
 	if (val) {
 		int ldpc;
 
-		ldpc = strcasecmp(val, "BCCCoding") != 0;
+		if (strcasecmp(val, "BCCCoding") == 0)
+			ldpc = 0;
+		else if (strcasecmp(val, "2xLDPCCoding") == 0)
+			ldpc = 2;
+		else
+			ldpc = 1;
 		wcn_sta_set_ldpc(dut, intf, ldpc);
 	}
 
@@ -19864,6 +20661,192 @@ static enum sigma_cmd_result mac80211_coding_type(struct sigma_dut *dut,
 
 
 static enum sigma_cmd_result
+mac80211_sta_get_active_links_bitmask_by_mac(struct sigma_dut *dut,
+					     struct sigma_conn *conn,
+					     const char *intf,
+					     const char *link_mac_str,
+					     int *active_bitmask)
+{
+	char link_id_str[8];
+	int link_id, all_links;
+	char *token, *saveptr, *mac_str_copy;
+
+	sigma_dut_print(dut, DUT_MSG_DEBUG, "%s: intf=%s link_mac_str=%s",
+			__func__, intf, link_mac_str);
+
+	all_links = get_connected_mlo_link_ids(dut, intf);
+	if (!all_links) {
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"%s: no connected MLO links found", __func__);
+		send_resp(dut, conn, SIGMA_ERROR,
+			  "errorCode,No connected MLO links");
+		return STATUS_SENT_ERROR;
+	}
+
+	*active_bitmask = 0;
+	mac_str_copy = strdup(link_mac_str);
+	if (!mac_str_copy)
+		return ERROR_SEND_STATUS;
+
+	token = strtok_r(mac_str_copy, " ", &saveptr);
+	while (token) {
+		if (get_mlo_link_id_link_mac(dut, intf, token,
+					     link_id_str,
+					     sizeof(link_id_str)) == 0) {
+			link_id = atoi(link_id_str);
+			if (link_id < 0 || link_id >= 32) {
+				sigma_dut_print(dut, DUT_MSG_ERROR,
+						"%s: invalid link_id %d for MAC %s",
+						__func__, link_id, token);
+				token = strtok_r(NULL, " ", &saveptr);
+				continue;
+			}
+			*active_bitmask |= (1 << link_id);
+			sigma_dut_print(dut, DUT_MSG_DEBUG,
+					"%s: MAC %s -> link_id %d",
+					__func__, token, link_id);
+		} else {
+			sigma_dut_print(dut, DUT_MSG_ERROR,
+					"%s: link_id not found for MAC %s",
+					__func__, token);
+		}
+		token = strtok_r(NULL, " ", &saveptr);
+	}
+	free(mac_str_copy);
+
+	if (!*active_bitmask) {
+		send_resp(dut, conn, SIGMA_ERROR,
+			  "errorCode,Could not resolve any link ID from MAC");
+		return STATUS_SENT_ERROR;
+	}
+
+	/* Mask against actually connected links to be safe */
+	*active_bitmask &= all_links;
+	if (!*active_bitmask) {
+		send_resp(dut, conn, SIGMA_ERROR,
+			  "errorCode,Active bitmask has no overlap with connected links");
+		return STATUS_SENT_ERROR;
+	}
+
+	return SUCCESS_SEND_STATUS;
+}
+
+
+static enum sigma_cmd_result
+mac80211_sta_apply_active_links(struct sigma_dut *dut,
+				struct sigma_conn *conn,
+				const char *intf,
+				int active_bitmask)
+{
+	char phy_name_path[128], phy_name[64];
+	char debugfs_path[256], bitmask_str[16];
+	ssize_t res;
+	int fd;
+	FILE *f;
+	char *newline;
+
+	res = snprintf(phy_name_path, sizeof(phy_name_path),
+		       "/sys/class/net/%s/phy80211/name", intf);
+	if (res < 0 || res >= (int) sizeof(phy_name_path)) {
+		send_resp(dut, conn, SIGMA_ERROR,
+			  "errorCode,phy80211 name path too long");
+		return STATUS_SENT_ERROR;
+	}
+
+	f = fopen(phy_name_path, "r");
+	if (!f) {
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"%s: fopen(%s) failed: %s",
+				__func__, phy_name_path, strerror(errno));
+		send_resp(dut, conn, SIGMA_ERROR,
+			  "errorCode,Failed to read phy name");
+		return STATUS_SENT_ERROR;
+	}
+
+	if (!fgets(phy_name, sizeof(phy_name), f)) {
+		fclose(f);
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"%s: fgets(%s) failed: %s",
+				__func__, phy_name_path, strerror(errno));
+		send_resp(dut, conn, SIGMA_ERROR,
+			  "errorCode,Failed to read phy name");
+		return STATUS_SENT_ERROR;
+	}
+	fclose(f);
+
+	newline = strpbrk(phy_name, "\r\n");
+	if (newline)
+		*newline = '\0';
+	if (!phy_name[0]) {
+		send_resp(dut, conn, SIGMA_ERROR,
+			  "errorCode,Invalid phy name");
+		return STATUS_SENT_ERROR;
+	}
+
+	res = snprintf(debugfs_path, sizeof(debugfs_path),
+		       "/sys/kernel/debug/ieee80211/%s/netdev:%s/active_links",
+		       phy_name, intf);
+	if (res < 0 || res >= (int) sizeof(debugfs_path)) {
+		send_resp(dut, conn, SIGMA_ERROR,
+			  "errorCode,debugfs path too long");
+		return STATUS_SENT_ERROR;
+	}
+
+	snprintf(bitmask_str, sizeof(bitmask_str), "0x%x", active_bitmask);
+
+	sigma_dut_print(dut, DUT_MSG_DEBUG,
+			"%s: writing '%s' to %s",
+			__func__, bitmask_str, debugfs_path);
+
+	fd = open(debugfs_path, O_WRONLY);
+	if (fd < 0) {
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"%s: open(%s) failed: %s",
+				__func__, debugfs_path, strerror(errno));
+		send_resp(dut, conn, SIGMA_ERROR,
+			  "errorCode,Failed to open active_links debugfs");
+		return STATUS_SENT_ERROR;
+	}
+
+	res = write(fd, bitmask_str, strlen(bitmask_str));
+	close(fd);
+
+	if (res < 0 || (size_t) res < strlen(bitmask_str)) {
+		sigma_dut_print(dut, DUT_MSG_ERROR,
+				"%s: write to %s failed: %s",
+				__func__, debugfs_path, strerror(errno));
+		send_resp(dut, conn, SIGMA_ERROR,
+			  "errorCode,Failed to write active_links debugfs");
+		return STATUS_SENT_ERROR;
+	}
+
+	sigma_dut_print(dut, DUT_MSG_INFO,
+			"%s: active_links set to 0x%x on %s/%s",
+			__func__, active_bitmask, phy_name, intf);
+	return SUCCESS_SEND_STATUS;
+}
+
+
+static enum sigma_cmd_result
+mac80211_sta_set_active_links(struct sigma_dut *dut,
+			      struct sigma_conn *conn,
+			      const char *intf,
+			      const char *link_mac_str)
+{
+	int active_bitmask;
+	enum sigma_cmd_result res;
+
+	res = mac80211_sta_get_active_links_bitmask_by_mac(dut, conn, intf,
+							   link_mac_str,
+							   &active_bitmask);
+	if (res != SUCCESS_SEND_STATUS)
+		return res;
+
+	return mac80211_sta_apply_active_links(dut, conn, intf, active_bitmask);
+}
+
+
+static enum sigma_cmd_result
 mac80211_sta_set_rfeature_he(const char *intf, struct sigma_dut *dut,
 			     struct sigma_conn *conn, struct sigma_cmd *cmd)
 {
@@ -19901,6 +20884,15 @@ mac80211_sta_set_rfeature_he(const char *intf, struct sigma_dut *dut,
 	val = get_param(cmd, "Ch_Pref");
 	if (val && mbo_set_non_pref_ch_list(dut, conn, intf, cmd) == 0)
 		return STATUS_SENT;
+
+	val = get_param(cmd, "ActiveTxMultiLinks");
+	if (val) {
+		enum sigma_cmd_result r;
+
+		r = mac80211_sta_set_active_links(dut, conn, intf, val);
+		if (r != SUCCESS_SEND_STATUS)
+			return r;
+	}
 
 	return SUCCESS_SEND_STATUS;
 }
@@ -20544,7 +21536,8 @@ static enum sigma_cmd_result cmd_sta_set_rfeature(struct sigma_dut *dut,
 		return cmd_sta_set_rfeature_vht(intf, dut, conn, cmd);
 
 	if (strcasecmp(prog, "HE") == 0 || strcasecmp(prog, "EHT") == 0 ||
-	    dut->device_mode == MODE_11BE || strcasecmp(prog, "P2P") == 0)
+	    dut->device_mode == MODE_11BE || strcasecmp(prog, "P2P") == 0 ||
+	    strcasecmp(prog, "UHR") == 0 || dut->device_mode == MODE_11BN)
 		return cmd_sta_set_rfeature_he(intf, dut, conn, cmd);
 
 	if (strcasecmp(prog, "MBO") == 0) {
@@ -20627,7 +21620,8 @@ static enum sigma_cmd_result cmd_sta_set_pwrsave(struct sigma_dut *dut,
 	} else if (get_driver_type(dut) == DRIVER_WCN) {
 		return cmd_sta_set_power_save_wcn(intf, dut, conn, cmd);
 	} else if (prog && get_driver_type(dut) == DRIVER_MAC80211 &&
-		   strcasecmp(prog, "HE") == 0) {
+		   (strcasecmp(prog, "HE") == 0 ||
+		    strcasecmp(prog, "UHR") == 0)) {
 		if (!powersave)
 			return INVALID_SEND_STATUS;
 		if (strcasecmp(powersave, "On") == 0)
