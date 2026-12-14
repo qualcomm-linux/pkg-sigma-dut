@@ -1,4 +1,4 @@
-sigma-dut (1.0.2-3~) UNRELEASED; urgency=medium
+sigma-dut (1.0.2-3) resolute; urgency=medium
 
   * update source code from https://github.com/qualcomm/sigma-dut/commit/fe272e21478f23ca2c41f1426fccff455865452e
 
