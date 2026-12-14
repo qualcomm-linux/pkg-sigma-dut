@@ -1,5 +1,11 @@
 sigma-dut (1.0.2-3~) UNRELEASED; urgency=medium
 
+  * update source code from https://github.com/qualcomm/sigma-dut/commit/fe272e21478f23ca2c41f1426fccff455865452e
+
+ -- geyi <geyi@qti.qualcomm.com>  Mon, 14 Dec 2026 02:47:31 +0000
+
+sigma-dut (1.0.2-3~) UNRELEASED; urgency=medium
+
   * WIP — update changelog before next release
 
  -- Jouni Malinen <jouni.malinen@oss.qualcomm.com>  Wed, 04 Nov 2026 02:47:31 +0000
