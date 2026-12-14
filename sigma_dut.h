@@ -1164,6 +1164,7 @@ struct sigma_dut {
 		PROGRAM_EHT,
 		PROGRAM_PR,
 		PROGRAM_P2P,
+		PROGRAM_UHR,
 	} program;
 
 	enum device_type {
@@ -1194,6 +1195,7 @@ struct sigma_dut {
 		MODE_11AC,
 		MODE_11AX,
 		MODE_11BE,
+		MODE_11BN,
 	} device_mode;
 
 	int wps_disable; /* Used for 60G to disable PCP from sending WPS IE */
@@ -1279,6 +1281,7 @@ struct sigma_dut {
 #endif /* NL80211_SUPPORT */
 
 	int sta_nss;
+	int sta_uhr_mcs;
 
 	int sta_async_twt_supp; /* Asynchronous TWT response event support */
 
